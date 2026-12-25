@@ -1,0 +1,8 @@
+{
+ "objectClassName":"domain","ldhName":"EXAMPLE.COM","handle":"EXAMPLE-001",
+ "status":["client transfer prohibited"],
+ "entities":[{"roles":["registrar"],"vcardArray":["vcard",[["fn",{},"text","Example Registrar"]]],"publicIds":[{"type":"IANA Registrar ID","identifier":"0000"}]}],
+ "events":[{"eventAction":"registration","eventDate":"2022-01-10T00:00:00Z"},{"eventAction":"expiration","eventDate":"2030-01-10T00:00:00Z"}],
+ "nameservers":[{"ldhName":"ns1.example.com"},{"ldhName":"ns2.example.com"}],
+ "secureDNS":{"delegationSigned":true}
+}

@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Summarize a single response from stdin. No HTTP client or shell execution."""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import textwrap
+from html.parser import HTMLParser
+
+LIMIT = 8 * 1024 * 1024
+SECRET = re.compile(r'password|passwd|secret|token|api.?key|authorization|cookie|private.?key|session|credential', re.I)
+
+
+def objects(value):
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def clean(value):
+    return ' '.join(''.join(c if c.isprintable() else ' ' for c in str(value)).split())
+
+
+def domain(d):
+    rows = [('Domain', d.get('ldhName') or d.get('unicodeName'))]
+    for e in objects(d.get('entities')):
+        roles = e.get('roles')
+        if not isinstance(roles, list) or 'registrar' not in roles:
+            continue
+        card = e.get('vcardArray')
+        fields = card[1] if isinstance(card,list) and len(card)>1 and isinstance(card[1],list) else []
+        name = next((f[3] for f in fields if isinstance(f,list) and len(f)>3 and f[0]=='fn' and isinstance(f[3],str)),None)
+        ident = next((i.get('identifier') for i in objects(e.get('publicIds')) if i.get('type')=='IANA Registrar ID'),None)
+        rows.extend([('Registrar',name),('Registrar ID',ident),('Registrar ref', e.get('handle') if not ident else None)])
+    status = d.get('status')
+    if isinstance(status,list):
+        rows.append(('Status',', '.join(s for s in status if isinstance(s,str))))
+    for e in objects(d.get('events')):
+        label = {'registration':'Registered','expiration':'Expires','last changed':'Updated'}.get(str(e.get('eventAction')))
+        if label:
+            rows.append((label,e.get('eventDate')))
+    ns = [n['ldhName'] for n in objects(d.get('nameservers')) if isinstance(n.get('ldhName'),str)]
+    if ns:
+        rows.append(('Nameservers',', '.join(ns[:12])))
+    dns = d.get('secureDNS')
+    if isinstance(dns,dict) and isinstance(dns.get('delegationSigned'),bool):
+        rows.append(('DNSSEC','Signed' if dns['delegationSigned'] else 'Unsigned'))
+    rows.append(('Handle',d.get('handle')))
+    return [(k,v) for k,v in rows if isinstance(v,(str,int)) and v!='']
+
+
+def summary(x):
+    if isinstance(x,list):
+        return f'{len(x)} items'
+    if isinstance(x,dict):
+        return f'{len(x)} fields'
+    return json.dumps(x) if x is None or isinstance(x,bool) else str(x)
+
+
+def generic(x,limit):
+    rows=[]
+    priority='error message detail title name status code id description count total results data'.split()
+    def visit(obj,path,depth):
+        if len(rows)>=limit:
+            return
+        if isinstance(obj,dict) and obj and depth<4:
+            keys=list(dict.fromkeys([k for k in priority if k in obj]+list(obj)[:limit]))
+            for k in keys:
+                if len(rows)>=limit:
+                    break
+                label=f'{path}.{k[:60]}' if path else k[:60]
+                if SECRET.search(k):
+                    rows.append((label,'[redacted]'))
+                else:
+                    visit(obj[k],label,depth+1)
+        elif isinstance(obj,list):
+            rows.append((path or 'Items',summary(obj)))
+            if depth<3:
+                for i,v in enumerate(obj[:3]):
+                    visit(v,f'{path}[{i}]',depth+1)
+        else:
+            rows.append((path or 'Value',summary(obj)))
+    visit(x,'',0)
+    return rows
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.current=None
+        self.fields={}
+    def handle_starttag(self, tag, attrs):
+        if tag in ('title','h1') and tag not in self.fields:
+            self.current=tag
+            self.fields[tag]=''
+        if tag=='meta':
+            a=dict(attrs)
+            if (a.get('name') or '').lower()=='description':
+                self.fields['description']=a.get('content') or ''
+    def handle_endtag(self,tag):
+        if self.current==tag:
+            self.current=None
+    def handle_data(self,s):
+        if self.current:
+            self.fields[self.current]+=s[:max(0,500-len(self.fields[self.current]))]
+
+
+def describe(raw,limit):
+    headers=[]
+    while re.match(rb'HTTP/\d(?:\.\d)? +\d{3}\b',raw):
+        match=re.search(rb'\r?\n\r?\n',raw[:65536])
+        if not match:
+            break
+        lines=raw[:match.start()].decode('latin1').splitlines()
+        headers.append(('HTTP',lines[0]))
+        for line in lines[1:]:
+            k,_,v=line.partition(':')
+            if k.lower() in ('content-type','content-length','retry-after','last-modified'):
+                headers.append((k,v.strip()))
+        raw=raw[match.end():]
+        if len(headers)>50:
+            break
+    if not raw.strip():
+        return ('Headers' if headers else 'Empty',headers)
+    try:
+        if b'\x00' in raw:
+            raise UnicodeError
+        s=raw.decode('utf-8-sig').strip()
+    except UnicodeError:
+        return 'Binary or non-UTF-8',headers+[('Body',f'{len(raw):,} bytes')]
+    try:
+        d=json.loads(s)
+    except (ValueError,RecursionError):
+        if re.match(r'<(?:!doctype html|html\b|head\b|title\b|body\b|h1\b)',s,re.I):
+            page=Page()
+            try:
+                page.feed(s[:131072])
+            except (ValueError,AssertionError):
+                pass
+            return 'HTML',headers+[(k.title(),v) for k,v in page.fields.items()]+[('Body',f'{len(raw):,} bytes')]
+        kind='Unparsed JSON' if s.startswith(('[','{')) else 'Text'
+        return kind,headers+[('Lines',len(s.splitlines())),('Preview',s[:500])]
+    if isinstance(d,dict) and d.get('objectClassName')=='domain':
+        rows=domain(d)
+        if rows:
+            return 'RDAP domain',headers+rows
+    return 'JSON',headers+generic(d,limit)
+
+
+def main():
+    parser=argparse.ArgumentParser(description='Summarize one curl response piped to stdin.')
+    parser.add_argument('-n','--limit',type=int,default=15,help='maximum rows (1-100)')
+    parser.add_argument('--no-color',action='store_true')
+    parser.add_argument('--version',action='version',version='curlbrief 1.0')
+    args=parser.parse_args()
+    if not 1<=args.limit<=100:
+        parser.error('use a limit from 1 to 100')
+    if sys.stdin.isatty():
+        parser.error('pipe a response into curlbrief or redirect a file with <')
+    raw=sys.stdin.buffer.read(LIMIT+1)
+    if not raw:
+        print('curlbrief: no output received. Check curl errors or use -i for headers.',file=sys.stderr)
+        return 1
+    if len(raw)>LIMIT:
+        print('curlbrief: response exceeds 8 MiB',file=sys.stderr)
+        return 2
+    kind,rows=describe(raw,args.limit+1)
+    color=sys.stdout.isatty() and not args.no_color and 'NO_COLOR' not in os.environ
+    width=max(36,min(100,shutil.get_terminal_size().columns-1))
+    def tint(s):
+        return '\033[1;36m'+s+'\033[0m' if color else s
+    print(tint('curlbrief  /  '+kind.upper()))
+    print('-'*width)
+    for label,value in rows[:args.limit]:
+        label=textwrap.shorten(clean(label),width=25,placeholder='...') if ' ' in clean(label) else clean(label)
+        label=label if len(label)<=25 else label[:10]+'...'+label[-12:]
+        text=clean(value)
+        text=text[:297]+'...' if len(text)>300 else text or '(empty)'
+        pad=18
+        if len(label)>=pad or width<55:
+            print(tint(label))
+            label=''
+            pad=3
+        lines=textwrap.wrap(text,width-pad,break_on_hyphens=False)
+        print(tint(label.ljust(pad))+('\n'+' '*pad).join(lines))
+    if len(rows)>args.limit:
+        print('... row limit reached')
+    return 0
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
