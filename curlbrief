@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Summarize a single response from stdin. No HTTP client or shell execution."""
 import argparse
+from http import HTTPStatus
+from collections import Counter
 import json
 import os
 import re
@@ -89,7 +91,14 @@ class Page(HTMLParser):
         super().__init__()
         self.current=None
         self.fields={}
+        self.counts=Counter()
+        self.headings=[]
     def handle_starttag(self, tag, attrs):
+        if tag in ('a','img','form','script','h1','h2','h3','h4','h5','h6'):
+            self.counts[tag]+=1
+        if tag in ('h2','h3') and len(self.headings)<5:
+            self.headings.append('')
+            self.current=tag
         if tag in ('title','h1') and tag not in self.fields:
             self.current=tag
             self.fields[tag]=''
@@ -101,7 +110,9 @@ class Page(HTMLParser):
         if self.current==tag:
             self.current=None
     def handle_data(self,s):
-        if self.current:
+        if self.current in ('h2','h3'):
+            self.headings[-1]+=s[:max(0,100-len(self.headings[-1]))]
+        elif self.current:
             self.fields[self.current]+=s[:max(0,500-len(self.fields[self.current]))]
 
 
@@ -112,7 +123,13 @@ def describe(raw,limit):
         if not match:
             break
         lines=raw[:match.start()].decode('latin1').splitlines()
-        headers.append(('HTTP',lines[0]))
+        parts=lines[0].split(None,2)
+        code=int(parts[1])
+        try:
+            phrase=HTTPStatus(code).phrase
+        except ValueError:
+            phrase=parts[2] if len(parts)>2 else 'Unknown status'
+        headers.append(('HTTP',f'{parts[0]} {code} {phrase}'))
         for line in lines[1:]:
             k,_,v=line.partition(':')
             if k.lower() in ('content-type','content-length','retry-after','last-modified'):
@@ -120,6 +137,8 @@ def describe(raw,limit):
         raw=raw[match.end():]
         if len(headers)>50:
             break
+    if not headers:
+        headers.append(('HTTP','Unavailable (use curl -i)'))
     if not raw.strip():
         return ('Headers' if headers else 'Empty',headers)
     try:
@@ -131,15 +150,31 @@ def describe(raw,limit):
     try:
         d=json.loads(s)
     except (ValueError,RecursionError):
-        if re.match(r'<(?:!doctype html|html\b|head\b|title\b|body\b|h1\b)',s,re.I):
+        if re.match(r'<(?:!doctype html|html\b|head\b|title\b|body\b|h[1-6]\b|main\b|div\b|article\b)',s,re.I):
             page=Page()
             try:
                 page.feed(s[:131072])
             except (ValueError,AssertionError):
                 pass
-            return 'HTML',headers+[(k.title(),v) for k,v in page.fields.items()]+[('Body',f'{len(raw):,} bytes')]
+            rows=[(k.title(),v) for k,v in page.fields.items() if v]
+            outline=' / '.join(clean(h) for h in page.headings if clean(h))
+            if outline:
+                rows.append(('Subheadings',outline))
+            counts=page.counts
+            headings=sum(counts['h'+str(i)] for i in range(1,7))
+            elements=[(headings,'heading'),(counts['a'],'anchor'),(counts['img'],'image'),
+                      (counts['form'],'form'),(counts['script'],'script tag')]
+            rows.append(('Structure',', '.join(f"{n} {label}" + ('s' if n!=1 else '') for n,label in elements)))
+            if len(s)>131072:
+                rows.append(('Coverage','First 131,072 characters'))
+            return 'HTML',headers+rows+[('Body',f'{len(raw):,} bytes')]
         kind='Unparsed JSON' if s.startswith(('[','{')) else 'Text'
         return kind,headers+[('Lines',len(s.splitlines())),('Preview',s[:500])]
+    if isinstance(d,dict):
+        keys=', '.join(k[:40] for k in list(d)[:8])
+        headers.append(('JSON object',f'{len(d)} keys'+('  |  '+keys if keys else '')+(' ...' if len(d)>8 else '')))
+    elif isinstance(d,list):
+        headers.append(('JSON array',f'{len(d)} items'))
     if isinstance(d,dict) and d.get('objectClassName')=='domain':
         rows=domain(d)
         if rows:
@@ -151,7 +186,7 @@ def main():
     parser=argparse.ArgumentParser(description='Summarize one curl response piped to stdin.')
     parser.add_argument('-n','--limit',type=int,default=15,help='maximum rows (1-100)')
     parser.add_argument('--no-color',action='store_true')
-    parser.add_argument('--version',action='version',version='curlbrief 1.0')
+    parser.add_argument('--version',action='version',version='curlbrief 1.1')
     args=parser.parse_args()
     if not 1<=args.limit<=100:
         parser.error('use a limit from 1 to 100')

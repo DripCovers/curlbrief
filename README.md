@@ -3,6 +3,19 @@
 A Linux terminal filter that turns one curl response into a short, labeled report.
 Python 3.9+ and the standard library. No API keys or network calls by the filter.
 
+## Response overview in 1.1
+
+    curl -sSi https://example.com | curlbrief
+
+Use -i so the filter receives the status and content type. A body alone cannot
+establish HTTP success or failure. Standard reason phrases are added to status
+codes for readability. Redirects can produce several HTTP lines.
+
+JSON summaries include object keys or array length. HTML summaries count headings,
+anchors, images, forms and script tags in the first 131,072 decoded characters.
+They also show up to five H2/H3 headings. This describes the returned markup only.
+Scripts are never run. A script element does not establish the server language.
+
 ## Quick start
 
 From the extracted directory, run the offline example.
@@ -36,7 +49,7 @@ Treat saved responses and reports as potentially sensitive.
 
 - Domain RDAP reports prefer registrar, status, dates, nameservers and DNSSEC when supplied.
 - JSON reports prioritize errors, names, IDs and common data fields. Lists show their length and up to three examples. Nested expansion stops at depth four.
-- HTML reports show the title, first heading and description when found in the first 128 KiB.
+- HTML reports show the title, first heading and description when found in the first 131,072 characters.
 - Text gets a short preview. Binary or non-UTF-8 data gets a byte count.
 - Common sensitive JSON keys are masked. Other data, including text and URLs, may still contain secrets.
 

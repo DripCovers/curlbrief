@@ -57,3 +57,21 @@ class Tests(unittest.TestCase):
 
     def test_limit(self):
         self.assertNotIn('second',run(b'{"first":1,"second":2}','-n','1'))
+
+    def test_status_and_structure(self):
+        result=run(b'HTTP/2 403\r\nContent-Type: text/html\r\n\r\n<html><h1>Denied</h1><h2>Help</h2><script></script><form></form></html>')
+        for expected in ('403 Forbidden','text/html','2 headings','Help','1 script','1 form'):
+            self.assertIn(expected,result)
+
+    def test_status_missing(self):
+        self.assertIn('Unavailable',run(b'{"status":200}'))
+
+    def test_json_shape(self):
+        data=run(b'HTTP/3 200\r\n\r\n{"name":"Hello","count":1}')
+        self.assertIn('200 OK',data)
+        self.assertIn('2 keys',data)
+
+    def test_redirect(self):
+        data=run(b'HTTP/1.1 301 Moved Permanently\r\n\r\nHTTP/2 200\r\n\r\nhello')
+        self.assertIn('301 Moved Permanently',data)
+        self.assertIn('200 OK',data)
